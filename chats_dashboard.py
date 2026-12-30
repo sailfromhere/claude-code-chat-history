@@ -66,20 +66,36 @@ SNIPPET_CHARS = 200
 TITLE_FALLBACK_CHARS = 70
 ACTIVE_WINDOW_MIN = 15  # a session is "active" if its last activity is within this many minutes
 
-# Public API list prices, USD per million tokens: (input, output).
-# Cache read ≈ 0.1× input; cache write (5-min) ≈ 1.25× input.
+# Public API list prices, USD per million tokens: (input, output, cache-read multiplier).
+# Source: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-29).
 PRICING = {
-    "claude-fable-5": (10.0, 50.0),
-    "claude-mythos-5": (10.0, 50.0),
-    "claude-opus-4-8": (5.0, 25.0),
-    "claude-opus-4-7": (5.0, 25.0),
-    "claude-opus-4-6": (5.0, 25.0),
-    "claude-sonnet-5": (3.0, 15.0),
-    "claude-sonnet-4-6": (3.0, 15.0),
-    "claude-haiku-4-5": (1.0, 5.0),
+    "claude-fable-5-2": (8.0, 40.0, 0.025),
+    "claude-mythos-5-2": (8.0, 40.0, 0.025),
+    "claude-fable-5-1": (10.0, 50.0, 0.025),
+    "claude-mythos-5-1": (10.0, 50.0, 0.025),
+    "claude-fable-5": (10.0, 50.0, 0.10),
+    "claude-mythos-5": (10.0, 50.0, 0.10),
+    "claude-opus-5-6": (4.0, 20.0, 0.05),
+    "claude-opus-5-5": (4.0, 20.0, 0.05),
+    "claude-opus-5": (5.0, 25.0, 0.10),
+    "claude-opus-4-8": (5.0, 25.0, 0.10),
+    "claude-opus-4-7": (5.0, 25.0, 0.10),
+    "claude-opus-4-6": (5.0, 25.0, 0.10),
+    "claude-opus-4-5": (5.0, 25.0, 0.10),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.05),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.05),
+    "claude-sonnet-5": (2.0, 10.0, 0.10),
+    "claude-sonnet-4-6": (3.0, 15.0, 0.10),
+    "claude-sonnet-4-5": (3.0, 15.0, 0.10),
+    "claude-haiku-5-5": (0.10, 0.50, 0.10),
+    "claude-haiku-4-5": (1.0, 5.0, 0.10),
 }
-CACHE_READ_MULT = 0.10
-CACHE_WRITE_MULT = 1.25
+CACHE_WRITE_5M_MULT = 1.25
+CACHE_WRITE_1H_MULT = 2.0
+FAST_MODE_MULT = 2.0  # usage.speed == "fast"
+# Models whose every rate is multiplied once a request's whole prompt (cache
+# included) exceeds a threshold: {model: (threshold tokens, multiplier)}.
+LONG_PROMPT_TIERS = {"claude-haiku-5-5": (100_000, 5.0)}
 
 # LLM titling via the local `claude` CLI.
 TITLE_MODEL = "haiku"
@@ -120,6 +136,7 @@ class Session:
     ai_title: str | None = None
     agent_name: str = ""  # harness-assigned session display name (last agent-name line)
     turn_durations: dict = field(default_factory=dict)  # assistant uuid → durationMs
+    subagent_entries: list[dict] = field(default_factory=list)  # usage only, never rendered
 
     # computed
     first_ts: str = ""
@@ -138,10 +155,15 @@ class Session:
     tok_cache_write: int = 0
     cost_usd: float = 0.0
     cost_complete: bool = True  # False if any model's price is unknown
+    usage_rows: list | None = None  # per-model token totals, see _compute_usage
 
     # per-session render caches (entries are immutable after load)
     _expansions: set | None = field(default=None, repr=False, compare=False)
     _results: dict | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def has_subagents(self) -> bool:
+        return bool(self.subagent_entries)
 
     @property
     def project_name(self) -> str:
@@ -211,6 +233,18 @@ def load_sessions(projects_dir: str) -> list[Session]:
             line.pop("_ptext", None)
             s.entries.append(line)
 
+    # Subagents write to <project>/<session id>/subagents/**. Their transcripts
+    # aren't shown, but their usage is part of what the session cost.
+    for path in sorted(glob.glob(os.path.join(projects_dir, "*", "*", "subagents", "**", "*.jsonl"),
+                                 recursive=True)):
+        parent = sessions.get(os.path.relpath(path, projects_dir).split(os.sep)[1])
+        if parent is None:
+            continue
+        for line in _iter_jsonl(path):
+            msg = line.get("message") if isinstance(line, dict) else None
+            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                parent.subagent_entries.append(line)
+
     result: list[Session] = []
     for sid, s in sessions.items():
         if not s.entries:
@@ -242,6 +276,14 @@ def _iter_jsonl(path: str):
         print(f"  warning: could not read {path}: {exc}", file=sys.stderr)
 
 
+def _response_key(entry: dict, n: int):
+    """Identifies the API response an assistant line belongs to. Claude Code
+    writes one line per content block, so several lines share a message id; a
+    line without a usable id stands for itself (n = its position)."""
+    mid = entry["message"].get("id")
+    return mid if isinstance(mid, str) and mid else n
+
+
 def _compute_metadata(s: Session) -> None:
     timestamps = [e.get("timestamp") for e in s.entries if e.get("timestamp")]
     if timestamps:
@@ -249,12 +291,13 @@ def _compute_metadata(s: Session) -> None:
 
     expansions = _session_expansions(s)
     first_command: str | None = None
+    replies: set = set()
 
-    for e in s.entries:
+    for n, e in enumerate(s.entries):
         role = (e.get("message") or {}).get("role")
         if role != "user":
             if role == "assistant" and not _is_sentinel_assistant(e):
-                s.n_asst += 1
+                replies.add(_response_key(e, n))
             continue
         if _is_noise(e):
             if _is_slash_command(e):
@@ -273,6 +316,7 @@ def _compute_metadata(s: Session) -> None:
             if text:
                 s.snippet = _truncate(text, SNIPPET_CHARS)
 
+    s.n_asst = len(replies)
     _compute_usage(s)
 
     # Prefer the AI title; then the harness-assigned session name (what Claude
@@ -290,51 +334,92 @@ def _compute_metadata(s: Session) -> None:
         s.title = "(untitled session)"
 
 
-def _price_for(model) -> tuple[float, float] | None:
-    """(input, output) $/MTok for a model id. Exact match first, then a
-    dash-boundary prefix match so date-suffixed ids (claude-haiku-4-5-20251001)
-    price as their base model instead of counting as unpriced."""
-    if not isinstance(model, str) or not model:
+def _priced_model(model) -> str | None:
+    """The PRICING key for a model id: an exact match, or the id minus a
+    -YYYYMMDD suffix. Nothing looser: "claude-sonnet-5-6" must not silently
+    price as "claude-sonnet-5" — an unlisted version should show as unpriced."""
+    if not isinstance(model, str):
         return None
-    price = PRICING.get(model)
-    if price is not None:
-        return price
-    for known, p in PRICING.items():
-        if model.startswith(known + "-"):
-            return p
-    return None
+    base = re.sub(r"-\d{8}$", "", model)
+    return base if base in PRICING else None
+
+
+# Token counts in a usage row; a row also has model/fast/long_prompt, the three
+# things that select its rates.
+_USAGE_COUNTS = ("in", "out", "cache_read", "cache_write_5m", "cache_write_1h")
+
+
+def _is_count(v: object) -> bool:
+    """A believable token count: these come from files we don't control, and a
+    NaN, a string or a 400-digit int would otherwise crash the whole render."""
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10**15
+
+
+def _count(v: object) -> int:
+    return v if _is_count(v) else 0
+
+
+def _usage_cost(rows: list[dict]) -> tuple[float, bool]:
+    """(USD, complete) for usage rows at today's PRICING. complete is False when
+    any row's model has no listed price (its tokens then add nothing)."""
+    cost, complete = 0.0, True
+    for r in rows:
+        model = _priced_model(r["model"])
+        if model is None:
+            if r["model"] not in ("", "<synthetic>"):
+                complete = False
+            continue
+        in_rate, out_rate, read_mult = PRICING[model]
+        mult = FAST_MODE_MULT if r["fast"] else 1.0
+        if r["long_prompt"]:
+            mult *= LONG_PROMPT_TIERS[model][1] if model in LONG_PROMPT_TIERS else 1.0
+        cost += mult * (
+            r["in"] * in_rate
+            + r["out"] * out_rate
+            + r["cache_read"] * in_rate * read_mult
+            + r["cache_write_5m"] * in_rate * CACHE_WRITE_5M_MULT
+            + r["cache_write_1h"] * in_rate * CACHE_WRITE_1H_MULT
+        ) / 1_000_000
+    return cost, complete
 
 
 def _compute_usage(s: Session) -> None:
-    """Sum token usage across assistant turns and estimate API-rate cost."""
-    for e in s.entries:
+    """Sum token usage across API responses and estimate API-rate cost. The
+    per-model rows are kept (and saved on the archive card) so later per-token
+    prices can still be applied once the transcript is gone. A prompt-length
+    tier added later can't be: long_prompt only covers tiers known now."""
+    # Every line of a response repeats its whole usage, so count each once.
+    responses: dict = {}
+    for n, e in enumerate(s.entries + s.subagent_entries):
         msg = e.get("message") or {}
-        if msg.get("role") != "assistant":
-            continue
-        u = msg.get("usage")
-        if not isinstance(u, dict):
-            continue
-        i = int(u.get("input_tokens") or 0)
-        o = int(u.get("output_tokens") or 0)
-        cr = int(u.get("cache_read_input_tokens") or 0)
-        cw = int(u.get("cache_creation_input_tokens") or 0)
+        if msg.get("role") == "assistant" and isinstance(msg.get("usage"), dict):
+            responses[_response_key(e, n)] = msg
+
+    rows: dict = {}
+    for msg in responses.values():
+        u = msg["usage"]
+        i = _count(u.get("input_tokens"))
+        o = _count(u.get("output_tokens"))
+        cr = _count(u.get("cache_read_input_tokens"))
+        # Without a TTL breakdown, assume the API's default 5-minute cache.
+        ttl = u.get("cache_creation")
+        cw_1h = _count(ttl.get("ephemeral_1h_input_tokens")) if isinstance(ttl, dict) else 0
+        cw = max(_count(u.get("cache_creation_input_tokens")), cw_1h)
         s.tok_in += i
         s.tok_out += o
         s.tok_cache_read += cr
         s.tok_cache_write += cw
 
-        price = _price_for(msg.get("model"))
-        if price is None:
-            if msg.get("model") not in (None, "<synthetic>"):
-                s.cost_complete = False
-            continue
-        in_rate, out_rate = price
-        s.cost_usd += (
-            i * in_rate
-            + o * out_rate
-            + cr * in_rate * CACHE_READ_MULT
-            + cw * in_rate * CACHE_WRITE_MULT
-        ) / 1_000_000
+        model = msg.get("model") if isinstance(msg.get("model"), str) else ""
+        tier = LONG_PROMPT_TIERS.get(_priced_model(model))
+        key = (model, u.get("speed") == "fast", bool(tier and i + cr + cw > tier[0]))
+        row = rows.setdefault(key, dict(zip(("model", "fast", "long_prompt"), key),
+                                        **dict.fromkeys(_USAGE_COUNTS, 0)))
+        for k, v in zip(_USAGE_COUNTS, (i, o, cr, cw - cw_1h, cw_1h)):
+            row[k] += v
+
+    s.usage_rows = list(rows.values())
+    s.cost_usd, s.cost_complete = _usage_cost(s.usage_rows)
 
 
 # --------------------------------------------------------------------------- #
@@ -1404,7 +1489,11 @@ def _fmt_tokens(n: int) -> str:
     return str(n)
 
 
-def _usage_html(s: Session) -> str:
+OLD_ESTIMATE_TIP = ("Saved before a counting fix: replies and tokens are overstated, and "
+                    "some models may be unpriced. Not included in totals")
+
+
+def _usage_html(s: Session | ArchivedCard) -> str:
     if not (s.tok_in or s.tok_out or s.tok_cache_read or s.tok_cache_write):
         return ""
     cost = f"${s.cost_usd:,.2f}" + ("" if s.cost_complete else "+")
@@ -1412,6 +1501,11 @@ def _usage_html(s: Session) -> str:
            f"cache read {s.tok_cache_read:,} · cache write {s.tok_cache_write:,} tokens. "
            f"Estimated at public API list prices"
            + ("" if s.cost_complete else "; some models unpriced (+)") + ".")
+    if s.has_subagents:
+        tip += " Includes subagents."
+    if _has_old_estimate(s):
+        cost += " · old estimate"
+        tip = OLD_ESTIMATE_TIP
     return (f'<span class="usage" data-tip="{_esc(tip)}">'
             f'{_fmt_tokens(s.tok_in)} in · {_fmt_tokens(s.tok_out)} out · '
             f'{_fmt_tokens(s.tok_cache_read)} cache · ~{cost}</span>')
@@ -1440,13 +1534,31 @@ def _date_group(ts: str) -> str:
 # --------------------------------------------------------------------------- #
 # Page generation
 # --------------------------------------------------------------------------- #
-def _atomic_write_text(path: str, content: str) -> None:
+def _atomic_write_bytes(path: str, data: bytes, *, irreplaceable: bool = False) -> None:
     """Write via a temp file + os.replace so a crash mid-write can't leave a
-    half-written page (os.replace is atomic on the same filesystem)."""
+    half-written page (os.replace is atomic on the same filesystem).
+    irreplaceable: overwriting a file that can't be regenerated, so also keep its
+    permissions and flush to disk before the old copy goes away."""
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            if irreplaceable:
+                shutil.copymode(path, tmp)
+                fh.flush()
+                os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except (OSError, ValueError):
+            pass
+        raise
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    # Bytes, not text mode: Windows would translate every newline.
+    _atomic_write_bytes(path, content.encode("utf-8"))
 
 
 RENDER_MANIFEST = ".render-manifest.json"
@@ -1477,7 +1589,7 @@ def _read_json_dict(path: str) -> dict:
 _CARD_FIELDS = ("session_id", "project_name", "title", "agent_name", "summary",
                 "snippet", "last_ts", "n_user", "n_asst", "initiated_by_sdk",
                 "cost_usd", "cost_complete", "tok_in", "tok_out",
-                "tok_cache_read", "tok_cache_write")
+                "tok_cache_read", "tok_cache_write", "usage_rows", "has_subagents")
 
 
 @dataclass
@@ -1502,11 +1614,37 @@ class ArchivedCard:
     tok_out: int
     tok_cache_read: int
     tok_cache_write: int
+    usage_rows: list | None = None  # None = saved before 2026-12-29, see _has_old_estimate
+    has_subagents: bool = False
     is_archived: bool = True
 
 
 def _card_fields(s: Session) -> dict:
     return {k: getattr(s, k) for k in _CARD_FIELDS}
+
+
+def _valid_usage_rows(card: ArchivedCard) -> bool:
+    """Well-formed rows that add up to the card's own token totals."""
+    rows = card.usage_rows
+    if not isinstance(rows, list) or not all(
+        isinstance(r, dict)
+        and isinstance(r.get("model"), str)
+        and isinstance(r.get("fast"), bool)
+        and isinstance(r.get("long_prompt"), bool)
+        and all(_is_count(r.get(k)) for k in _USAGE_COUNTS)
+        for r in rows):
+        return False
+    i, o, cr, cw_5m, cw_1h = (sum(r[k] for r in rows) for k in _USAGE_COUNTS)
+    return (i, o, cr, cw_5m + cw_1h) == (card.tok_in, card.tok_out,
+                                         card.tok_cache_read, card.tok_cache_write)
+
+
+def _has_old_estimate(s) -> bool:
+    """An archived card saved without per-model usage. Its totals counted each
+    response several times and can't be corrected, so they're shown labelled
+    and kept out of every rollup."""
+    return (getattr(s, "is_archived", False) and s.usage_rows is None
+            and _session_tokens(s) > 0)
 
 
 def _archived_card_from_fields(fields: dict) -> ArchivedCard | None:
@@ -1536,10 +1674,13 @@ def _archived_card_from_fields(fields: dict) -> ArchivedCard | None:
     cost = fields.get("cost_usd")
     if not isinstance(cost, (int, float)) or isinstance(cost, bool):
         return None
-    try:
-        return ArchivedCard(**{k: fields[k] for k in _CARD_FIELDS}, is_archived=True)
-    except KeyError:
-        return None
+    card = ArchivedCard(**{k: fields.get(k) for k in _CARD_FIELDS}, is_archived=True)
+    card.has_subagents = card.has_subagents is True  # absent on older cards
+    if _valid_usage_rows(card):
+        card.cost_usd, card.cost_complete = _usage_cost(card.usage_rows)
+    else:
+        card.usage_rows = None
+    return card
 
 
 def _known_cards(sessions: list[Session], output_dir: str) -> list:
@@ -1634,8 +1775,39 @@ def _session_render_fp(s: Session) -> str:
     # session's final assistant entry, changing neither entry count nor last_ts.
     dur_sig = f"{len(s.turn_durations)}:{sum(v or 0 for v in s.turn_durations.values())}"
     key = "|".join([str(len(s.entries)), s.first_ts, s.last_ts, s.title,
-                    s.summary, s.project_path, dur_sig, _generator_hash()])
+                    s.summary, s.project_path, dur_sig, _generator_hash(),
+                    str(_session_tokens(s))])  # subagents add usage but no entries
     return hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()
+
+
+_USAGE_SPAN_RE = re.compile(rb'<span class="usage" data-tip="[^"]*">[^<]*</span>')
+
+
+def _refresh_archived_header(sessions_dir: str, sid: str, card: ArchivedCard) -> None:
+    """Bring the cost in an archived page's header in line with its card. The
+    page can't be re-rendered (its source is gone), so replace just that span,
+    and leave the file alone unless the header looks exactly as expected."""
+    # sid is a manifest key: it must be a plain name and match the card, or a
+    # poisoned manifest could aim this at another file.
+    if os.path.basename(sid) != sid or card.session_id != sid:
+        return
+    path = os.path.join(sessions_dir, f"{sid}.html")
+    try:
+        if os.path.islink(path):
+            return
+        with open(path, "rb") as fh:
+            head = fh.read(262_144)  # enough for the inlined CSS + header
+            end = head.find(b"</header>")
+            spans = list(_USAGE_SPAN_RE.finditer(head, 0, end)) if end >= 0 else []
+            new = _usage_html(card).encode("utf-8")
+            if len(spans) != 1 or not new or spans[0].group() == new:
+                return
+            page = head + fh.read()
+        page.decode("utf-8")  # not a page we wrote if this fails
+        _atomic_write_bytes(path, page[:spans[0].start()] + new + page[spans[0].end():],
+                            irreplaceable=True)
+    except (OSError, ValueError) as exc:  # ValueError: bad UTF-8, or a NUL in the path
+        print(f"  warning: could not update {path!r}: {exc}", file=sys.stderr)
 
 
 def write_site(sessions: list[Session], output_dir: str,
@@ -1739,6 +1911,7 @@ def write_site(sessions: list[Session], output_dir: str,
                     stub = _archived_card_from_fields(fields)
                     if stub is not None:
                         archived_stubs.append(stub)
+                        _refresh_archived_header(sessions_dir, sid, stub)
                         new_card_meta.setdefault(sid, fields)
                     # else: no usable card metadata (e.g. this is the first run
                     # after upgrading, or the sidecar row is corrupt) — the page
@@ -1815,24 +1988,35 @@ def _index_page(sessions: list[Session], trash: dict | None = None,
     p_complete: dict[str, bool] = {}
     tot_tok = tot_cost = 0.0
     tot_complete = True
+    p_old: dict[str, int] = {}  # sessions left out of the rollups
     for s in sessions:
         p = s.project_name
         toks = _session_tokens(s)
         counts[p] = counts.get(p, 0) + 1
+        if p not in projects:
+            projects.append(p)
+        if _has_old_estimate(s):
+            p_old[p] = p_old.get(p, 0) + 1
+            continue
         p_tok[p] = p_tok.get(p, 0) + toks
         p_cost[p] = p_cost.get(p, 0.0) + s.cost_usd
         p_complete[p] = p_complete.get(p, True) and s.cost_complete
         tot_tok += toks
         tot_cost += s.cost_usd
         tot_complete = tot_complete and s.cost_complete
-        if p not in projects:
-            projects.append(p)
+
+    def pcost(tokens: int, cost: float, complete: bool, n_old: int) -> str:
+        text = ("old estimates only" if n_old and not tokens
+                else _tally_str(tokens, cost, complete))
+        tip = (f' data-tip="Leaves out {n_old} archived session(s) that only have '
+               f'an old, unreliable estimate"' if n_old else "")
+        return f'<span class="pcost"{tip}>{text}</span>'
 
     sidebar = [
         f'<button class="proj active" data-project="" onclick="filterProject(this,\'\')">'
         f'<span class="proj-name">All projects</span>'
         f'<span class="count">{len(sessions)}</span>'
-        f'<span class="pcost">{_tally_str(int(tot_tok), tot_cost, tot_complete)}</span></button>'
+        f'{pcost(int(tot_tok), tot_cost, tot_complete, sum(p_old.values()))}</button>'
     ]
     for p in projects:
         sidebar.append(
@@ -1840,7 +2024,7 @@ def _index_page(sessions: list[Session], trash: dict | None = None,
             f'onclick="filterProject(this,\'{_esc(p)}\')">'
             f'<span class="proj-dot"></span><span class="proj-name">{_esc(p)}</span>'
             f'<span class="count">{counts[p]}</span>'
-            f'<span class="pcost">{_tally_str(p_tok[p], p_cost[p], p_complete[p])}</span></button>'
+            f'{pcost(p_tok.get(p, 0), p_cost.get(p, 0.0), p_complete.get(p, True), p_old.get(p, 0))}</button>'
         )
 
     cards = []
@@ -1859,6 +2043,12 @@ def _index_page(sessions: list[Session], trash: dict | None = None,
                  f'● live</span>') if active else ""
         toks = _session_tokens(s)
         tally = f' · {_tally_str(toks, s.cost_usd, s.cost_complete)}' if toks else ""
+        # data-* feed the date-group tallies, so an old estimate contributes 0.
+        d_cost, d_tok, d_inc = s.cost_usd, toks, 0 if s.cost_complete else 1
+        if _has_old_estimate(s):
+            tally += (f' <span class="old-est" data-tip="{_esc(OLD_ESTIMATE_TIP)}">'
+                      'old estimate</span>')
+            d_cost, d_tok, d_inc = 0.0, 0, 0
         sdk_pill = ('<span class="sdk-pill" data-tip="Submitted by Claude or a tool '
                     '(a headless claude -p run), not typed by you">⚙ SDK</span>'
                     if s.initiated_by_sdk else "")
@@ -1876,8 +2066,8 @@ def _index_page(sessions: list[Session], trash: dict | None = None,
             f'onclick="selectCard(this)" style="--phue:{_hue(s.project_name)}" '
             f'data-sid="{sid_esc}" '
             f'data-project="{_esc(s.project_name)}" data-search="{haystack}" '
-            f'data-cost="{s.cost_usd:.4f}" data-tok="{toks}" '
-            f'data-inc="{0 if s.cost_complete else 1}">'
+            f'data-cost="{d_cost:.4f}" data-tok="{d_tok}" '
+            f'data-inc="{d_inc}">'
             f'<div class="card-top"><span class="proj-badge">{_esc(s.project_name)}</span>'
             f'{sdk_pill}{archived_pill}'
             f'<span class="date">{badge}{_esc(_fmt_date(s.last_ts))}</span>{del_btn}</div>'
@@ -2278,6 +2468,7 @@ font-size:11px;font-weight:600;padding:2px 8px;border-radius:20px}
 @media (prefers-color-scheme:dark){.proj-badge{background:hsl(var(--phue,265) 38% 26%);color:hsl(var(--phue,265) 70% 80%)}}
 .sdk-pill{font-size:10.5px;font-weight:600;color:var(--accent);background:var(--badge);
   padding:2px 7px;border-radius:20px;cursor:help;white-space:nowrap}
+.old-est { font-style:italic; border-bottom:1px dotted currentColor; }
 .archived-pill{font-size:10.5px;font-weight:600;color:var(--muted);background:var(--code);
   padding:2px 7px;border-radius:20px;cursor:help;white-space:nowrap;border:1px dashed var(--line)}
 .card.archived{opacity:.72}

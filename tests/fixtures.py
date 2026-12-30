@@ -162,14 +162,25 @@ def tool_use_block(name: str, inp: dict, tid: str) -> dict:
     return {"type": "tool_use", "id": tid, "name": name, "input": inp}
 
 
-def assistant_usage(model: str, *, input=0, output=0, cache_read=0, cache_write=0) -> dict:
+def assistant_usage(model: str, *, input=0, output=0, cache_read=0, cache_write=0,
+                    cache_write_1h=None, speed=None, msg_id=None) -> dict:
     usage = {
         "input_tokens": input,
         "output_tokens": output,
         "cache_read_input_tokens": cache_read,
         "cache_creation_input_tokens": cache_write,
     }
-    return _entry("assistant", [{"type": "text", "text": "ok"}], model=model, usage=usage)
+    if cache_write_1h is not None:
+        usage["cache_creation"] = {
+            "ephemeral_5m_input_tokens": cache_write - cache_write_1h,
+            "ephemeral_1h_input_tokens": cache_write_1h,
+        }
+    if speed is not None:
+        usage["speed"] = speed
+    e = _entry("assistant", [{"type": "text", "text": "ok"}], model=model, usage=usage)
+    if msg_id is not None:
+        e["message"]["id"] = msg_id
+    return e
 
 
 def ai_title_line(session_id: str, title: str) -> dict:

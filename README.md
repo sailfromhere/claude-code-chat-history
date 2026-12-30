@@ -173,12 +173,17 @@ The dashboard estimates costs using public Claude API list prices. Models tracke
 
 | Model | Input (per 1M tokens) | Output (per 1M tokens) |
 |-------|----------------------|------------------------|
-| Fable 5 / Mythos 5 | $10.00 | $50.00 |
-| Opus 4.6–4.8 | $5.00 | $25.00 |
-| Sonnet 4.6 / Sonnet 5 | $3.00 | $15.00 |
+| Fable 5.2 / Mythos 5.2 | $8.00 | $40.00 |
+| Fable 5–5.1 / Mythos 5–5.1 | $10.00 | $50.00 |
+| Opus 5.5–5.6 | $4.00 | $20.00 |
+| Opus 4.5–5 | $5.00 | $25.00 |
+| Sonnet 5–5.6 | $2.00 | $10.00 |
+| Sonnet 4.5–4.6 | $3.00 | $15.00 |
+| Haiku 5.5 (prompts up to 100K tokens) | $0.10 | $0.50 |
+| Haiku 5.5 (longer prompts) | $0.50 | $2.50 |
 | Haiku 4.5 | $1.00 | $5.00 |
 
-Cache reads are priced at 10% of input; cache writes at 125% of input. Sessions using unrecognized models show token counts but no dollar estimate.
+Cache reads are priced at 2.5–10% of input depending on the model; cache writes at 125% of input (5-minute cache) or 200% (1-hour cache). Fast mode doubles all rates. Archived sessions are re-estimated from saved per-model token counts; ones archived before those were saved are labelled "old estimate" and left out of totals. Subagent usage counts towards the session that started it. Sessions using unrecognized models show token counts but no dollar estimate.
 
 ## Managing sessions: delete, restore, retention
 
@@ -230,7 +235,7 @@ Code still has; the CLI prints a note when this happens.
 python3 -m unittest discover -s tests
 ```
 
-173 tests covering attribution logic, markdown rendering, cost math, date handling, incremental rendering, the archive/trash/retention lifecycle, and output structure. All tests use synthetic fixtures (no real chat data).
+204 tests covering attribution logic, markdown rendering, cost math, date handling, incremental rendering, the archive/trash/retention lifecycle, and output structure. All tests use synthetic fixtures (no real chat data).
 
 ## License
 
